@@ -230,7 +230,8 @@ func (r InputResponses) DecodeFor(requests InputRequests) error {
 // [CallToolResult], [GetPromptResult], and [ReadResourceResult].
 type MultiRoundTripResult struct {
 	// InputRequests are the requests the client must fulfil before retrying.
-	// Present only when ResultType is [ResultTypeInputRequired].
+	// Present when ResultType is [ResultTypeInputRequired]. Clients also treat
+	// a present map as a request when a proxy omitted resultType.
 	InputRequests InputRequests `json:"inputRequests,omitempty"`
 
 	// RequestState is an opaque token the client must pass back verbatim when
@@ -280,23 +281,30 @@ type MultiRoundTripParams struct {
 // NeedsInput reports whether the result asks the client for more input before
 // the original request can complete.
 func (r *InputRequiredResult) NeedsInput() bool {
-	return r != nil && r.ResultType == ResultTypeInputRequired
+	return r != nil && multiRoundTripNeedsInput(r.ResultType, r.InputRequests, r.RequestState)
 }
 
 // NeedsInput reports whether the result asks the client for more input before
 // the original request can complete.
 func (r *CallToolResult) NeedsInput() bool {
-	return r != nil && r.ResultType == ResultTypeInputRequired
+	return r != nil && multiRoundTripNeedsInput(r.ResultType, r.InputRequests, r.RequestState)
 }
 
 // NeedsInput reports whether the result asks the client for more input before
 // the original request can complete.
 func (r *GetPromptResult) NeedsInput() bool {
-	return r != nil && r.ResultType == ResultTypeInputRequired
+	return r != nil && multiRoundTripNeedsInput(r.ResultType, r.InputRequests, r.RequestState)
 }
 
 // NeedsInput reports whether the result asks the client for more input before
 // the original request can complete.
 func (r *ReadResourceResult) NeedsInput() bool {
-	return r != nil && r.ResultType == ResultTypeInputRequired
+	return r != nil && multiRoundTripNeedsInput(r.ResultType, r.InputRequests, r.RequestState)
+}
+
+// multiRoundTripNeedsInput reports whether a result belongs to a multi
+// round-trip exchange. Some proxies drop resultType, so the presence of input
+// requests or a request state must also trigger another round.
+func multiRoundTripNeedsInput(resultType ResultType, requests InputRequests, requestState string) bool {
+	return resultType == ResultTypeInputRequired || requests != nil || requestState != ""
 }

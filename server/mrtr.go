@@ -205,6 +205,7 @@ func resolveMultiRoundTrip[T any](
 		return result, nil
 	}
 
+	batch := inputResponseBatch{}
 	for attempt := 0; ; attempt++ {
 		requests, state, pending := needsInput(result)
 		if !pending {
@@ -223,10 +224,11 @@ func resolveMultiRoundTrip[T any](
 		if err != nil {
 			return nil, err
 		}
+		batch.merge(state, responses)
 
 		result, err = retry(ctx, mcp.MultiRoundTripParams{
-			InputResponses: responses,
-			RequestState:   state,
+			InputResponses: batch.responses,
+			RequestState:   batch.state,
 		})
 		if err != nil {
 			return nil, err
@@ -234,8 +236,40 @@ func resolveMultiRoundTrip[T any](
 	}
 }
 
+// inputResponseBatch binds the answers collected for a request state to that
+// state. Answers from an earlier state must not be sent back after the handler
+// advances the state, because the handler would see them as conflicting
+// parameters for the new state.
+type inputResponseBatch struct {
+	state     string
+	responses mcp.InputResponses
+}
+
+// merge records the responses collected for state. Answers accumulate while
+// the handler keeps the same state; a state change discards the previous batch
+// before adding the new answers.
+func (b *inputResponseBatch) merge(state string, responses mcp.InputResponses) {
+	if b.state != state {
+		b.state = state
+		b.responses = nil
+	}
+	if len(responses) == 0 {
+		return
+	}
+	merged := make(mcp.InputResponses, len(b.responses)+len(responses))
+	for id, response := range b.responses {
+		merged[id] = response
+	}
+	for id, response := range responses {
+		merged[id] = response
+	}
+	b.responses = merged
+}
+
 // fulfillInputRequests answers a handler's input requests by issuing the
-// server-initiated requests that protocol versions before 2026-07-28 used.
+// server-initiated requests that protocol versions before 2026-07-28 used. A
+// request that fails does not discard the answers already collected for the
+// others; the call only fails when every request failed.
 func (s *MCPServer) fulfillInputRequests(
 	ctx context.Context,
 	requests mcp.InputRequests,
@@ -247,7 +281,7 @@ func (s *MCPServer) fulfillInputRequests(
 		mu        sync.Mutex
 		wg        sync.WaitGroup
 		responses = make(mcp.InputResponses, len(requests))
-		firstErr  error
+		errs      []error
 	)
 
 	for id, request := range requests {
@@ -258,10 +292,7 @@ func (s *MCPServer) fulfillInputRequests(
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("fulfilling input request %q: %w", id, err)
-					cancel()
-				}
+				errs = append(errs, fmt.Errorf("fulfilling input request %q: %w", id, err))
 				return
 			}
 			responses[id] = response
@@ -269,8 +300,8 @@ func (s *MCPServer) fulfillInputRequests(
 	}
 	wg.Wait()
 
-	if firstErr != nil {
-		return nil, fmt.Errorf("multi round-trip: %w", firstErr)
+	if len(errs) > 0 && len(responses) == 0 {
+		return nil, fmt.Errorf("multi round-trip: %w", errors.Join(errs...))
 	}
 	return responses, nil
 }

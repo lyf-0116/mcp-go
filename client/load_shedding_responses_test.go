@@ -21,8 +21,9 @@ func (retryRootsHandler) ListRoots(context.Context, mcp.ListRootsRequest) (*mcp.
 	return &mcp.ListRootsResult{Roots: []mcp.Root{{URI: "file:///fresh", Name: "fresh"}}}, nil
 }
 
-// TestClientPreservesResponsesAcrossLoadShedding verifies answer retention and replacement on the HTTP wire.
-func TestClientPreservesResponsesAcrossLoadShedding(t *testing.T) {
+// TestClientBindsResponsesToRequestState verifies that answers accumulate
+// while a state is current and are dropped when the server advances the state.
+func TestClientBindsResponsesToRequestState(t *testing.T) {
 	tests := []struct {
 		name, method, result string
 		call                 func(*Client, mcp.MultiRoundTripParams) error
@@ -121,12 +122,12 @@ func TestClientPreservesResponsesAcrossLoadShedding(t *testing.T) {
 			firstJSON, err := json.Marshal(rounds[0].InputResponses)
 			require.NoError(t, err)
 			require.JSONEq(t, string(initialJSON), string(firstJSON))
-			require.Equal(t, rounds[0].InputResponses, rounds[1].InputResponses, "empty requests retain caller answers")
+			require.Empty(t, rounds[1].InputResponses, "caller answers are dropped when the state advances")
 			require.NotContains(t, rounds[2].InputResponses, "old", "fresh input requests replace prior answers")
 			freshJSON, err := json.Marshal(rounds[2].InputResponses)
 			require.NoError(t, err)
 			require.JSONEq(t, `{"fresh":{"roots":[{"uri":"file:///fresh","name":"fresh"}]}}`, string(freshJSON))
-			require.Equal(t, rounds[2].InputResponses, rounds[3].InputResponses, "empty requests retain newly fulfilled answers")
+			require.Empty(t, rounds[3].InputResponses, "answers are dropped when the state advances again")
 		})
 	}
 }

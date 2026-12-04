@@ -10,6 +10,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func testElicitationParams(message string) mcp.ElicitationParams {
+	return mcp.ElicitationParams{
+		Mode:    mcp.ElicitationModeForm,
+		Message: message,
+		RequestedSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"name": map[string]any{"type": "string"}},
+		},
+	}
+}
+
 // confirmThenGreet is a tool that needs a name from the user before it can
 // answer. It is written once, in the multi round-trip style, and works against
 // clients of either protocol era.
@@ -137,6 +148,59 @@ func TestMultiRoundTrip_LegacyClientIsBridged(t *testing.T) {
 	assert.Equal(t, 1, session.calls, "the server should have elicited on the handler's behalf")
 	require.Len(t, result.Content, 1)
 	assert.Equal(t, "hello Legacy", result.Content[0].(mcp.TextContent).Text)
+}
+
+func TestMultiRoundTrip_LegacyClientAccumulatesAnswers(t *testing.T) {
+	srv := newMRTRServer(t)
+	srv.AddTool(mcp.NewTool("twoSteps"), func(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		first := ElicitationResponse(request.Params.InputResponses, "first")
+		second := ElicitationResponse(request.Params.InputResponses, "second")
+		switch {
+		case first == nil:
+			return NewInputRequestBuilder("step=1").
+				Elicit("first", testElicitationParams("first?")).
+				ToolResult(), nil
+		case second == nil:
+			return NewInputRequestBuilder("step=1").
+				Elicit("second", testElicitationParams("second?")).
+				ToolResult(), nil
+		default:
+			return mcp.NewToolResultText("got both"), nil
+		}
+	})
+
+	session := newMRTRSession("legacy")
+	session.response = &mcp.ElicitationResult{
+		ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionAccept},
+	}
+
+	result := callToolInEra(t, srv, session, mcp.CallToolParams{Name: "twoSteps"}, false)
+
+	assert.False(t, result.NeedsInput())
+	assert.Equal(t, 2, session.calls, "both answers should be carried into the final retry")
+	require.Len(t, result.Content, 1)
+	assert.Equal(t, "got both", result.Content[0].(mcp.TextContent).Text)
+}
+
+func TestMultiRoundTrip_KeepsSuccessfulInputResponses(t *testing.T) {
+	srv := NewMCPServer("mrtr-test", "1.0.0", WithElicitation())
+	session := newMRTRSession("legacy")
+	session.response = &mcp.ElicitationResult{
+		ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionAccept},
+	}
+
+	ctx := srv.WithContext(t.Context(), session)
+	ctx = WithRequestProtocolInfo(ctx, &RequestProtocolInfo{})
+	requests := mcp.InputRequests{
+		"who":    mcp.NewElicitationInputRequest(testElicitationParams("who?")),
+		"broken": mcp.InputRequest{Method: mcp.MCPMethod("unsupported")},
+	}
+
+	responses, err := srv.fulfillInputRequests(ctx, requests)
+	require.NoError(t, err)
+	require.Len(t, responses, 1)
+	require.Contains(t, responses, "who")
+	require.NotContains(t, responses, "broken")
 }
 
 func TestMultiRoundTrip_ServerInitiatedRequestsRejectedOnModern(t *testing.T) {

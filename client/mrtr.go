@@ -62,6 +62,10 @@ func multiRoundTrip[T any](
 	needsInput func(*T) (mcp.InputRequests, string, bool),
 ) (*T, error) {
 	params := initial
+	batch := inputResponseBatch{
+		state:     initial.RequestState,
+		responses: cloneInputResponses(initial.InputResponses),
+	}
 	loadShedding := 0
 
 	for attempt := 1; ; attempt++ {
@@ -101,15 +105,63 @@ func multiRoundTrip[T any](
 			if err != nil {
 				return nil, err
 			}
-			params.InputResponses = responses
+			batch.merge(state, responses)
+		} else {
+			batch.merge(state, nil)
 		}
-		params.RequestState = state
+		params.InputResponses = batch.responses
+		params.RequestState = batch.state
 	}
+}
+
+// inputResponseBatch binds the answers collected for a request state to that
+// state. Answers from an earlier state must not be echoed back after the
+// server advances the state, because the server would see them as conflicting
+// parameters for the new state.
+type inputResponseBatch struct {
+	state     string
+	responses mcp.InputResponses
+}
+
+// merge records the responses collected for state. Answers accumulate while
+// the server keeps the same state; a state change discards the previous batch
+// before adding the new answers.
+func (b *inputResponseBatch) merge(state string, responses mcp.InputResponses) {
+	if b.state != state {
+		b.state = state
+		b.responses = nil
+	}
+	if len(responses) == 0 {
+		return
+	}
+	merged := make(mcp.InputResponses, len(b.responses)+len(responses))
+	for id, response := range b.responses {
+		merged[id] = response
+	}
+	for id, response := range responses {
+		merged[id] = response
+	}
+	b.responses = merged
+}
+
+// cloneInputResponses copies a caller-supplied response map so that merging
+// new answers does not mutate the caller's request.
+func cloneInputResponses(responses mcp.InputResponses) mcp.InputResponses {
+	if len(responses) == 0 {
+		return nil
+	}
+	clone := make(mcp.InputResponses, len(responses))
+	for id, response := range responses {
+		clone[id] = response
+	}
+	return clone
 }
 
 // fulfillInputRequests answers a server's input requests using the handlers
 // registered on the client. Requests are fulfilled concurrently, because they
-// are independent by construction.
+// are independent by construction. A request that fails does not discard the
+// answers already collected for the others; the call only fails when every
+// request failed.
 func (c *Client) fulfillInputRequests(
 	ctx context.Context,
 	requests mcp.InputRequests,
@@ -125,7 +177,7 @@ func (c *Client) fulfillInputRequests(
 		mu        sync.Mutex
 		wg        sync.WaitGroup
 		responses = make(mcp.InputResponses, len(requests))
-		firstErr  error
+		errs      []error
 	)
 
 	for id, request := range requests {
@@ -136,10 +188,7 @@ func (c *Client) fulfillInputRequests(
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("fulfilling input request %q: %w", id, err)
-					cancel()
-				}
+				errs = append(errs, fmt.Errorf("fulfilling input request %q: %w", id, err))
 				return
 			}
 			responses[id] = response
@@ -147,8 +196,8 @@ func (c *Client) fulfillInputRequests(
 	}
 	wg.Wait()
 
-	if firstErr != nil {
-		return nil, fmt.Errorf("multi round-trip: %w", firstErr)
+	if len(errs) > 0 && len(responses) == 0 {
+		return nil, fmt.Errorf("multi round-trip: %w", errors.Join(errs...))
 	}
 	return responses, nil
 }
